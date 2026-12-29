@@ -131,6 +131,90 @@ spec:
 """,
     ),
     (
+        "ports: several mappings with name, UDP and appProtocol",
+        True,
+        """
+apiVersion: ecsctl/v1
+kind: Service
+metadata: {name: app, cluster: prod}
+spec:
+  cpu: "1024"
+  memory: "2048"
+  containers:
+    - name: app
+      image: app:latest
+      ports:
+        - {containerPort: 8080, name: http, appProtocol: HTTP}
+        - {containerPort: 9090, name: metrics}
+        - {containerPort: 5353, protocol: UDP}
+        - {containerPort: 5354, protocol: udp, appProtocol: grpc}
+""",
+    ),
+    (
+        "ports: hostPort is not part of the spec",
+        False,
+        """
+apiVersion: ecsctl/v1
+kind: Service
+metadata: {name: app, cluster: prod}
+spec:
+  cpu: "1024"
+  memory: "2048"
+  containers:
+    - name: app
+      image: app:latest
+      ports: [{containerPort: 8080, hostPort: 8080}]
+""",
+    ),
+    (
+        "ports: name with uppercase letters",
+        False,
+        """
+apiVersion: ecsctl/v1
+kind: Service
+metadata: {name: app, cluster: prod}
+spec:
+  cpu: "1024"
+  memory: "2048"
+  containers:
+    - name: app
+      image: app:latest
+      ports: [{containerPort: 8080, name: HTTP}]
+""",
+    ),
+    (
+        "ports: containerPort 0",
+        False,
+        """
+apiVersion: ecsctl/v1
+kind: Service
+metadata: {name: app, cluster: prod}
+spec:
+  cpu: "1024"
+  memory: "2048"
+  containers:
+    - name: app
+      image: app:latest
+      ports: [{containerPort: 0}]
+""",
+    ),
+    (
+        "ports: unknown protocol",
+        False,
+        """
+apiVersion: ecsctl/v1
+kind: Service
+metadata: {name: app, cluster: prod}
+spec:
+  cpu: "1024"
+  memory: "2048"
+  containers:
+    - name: app
+      image: app:latest
+      ports: [{containerPort: 8080, protocol: SCTP}]
+""",
+    ),
+    (
         "neither image nor containers",
         False,
         """

@@ -218,7 +218,53 @@
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 65535,
-                "default": 0
+                "default": 0,
+                "description": "Single TCP container port. Use ports instead for several ports, UDP, a Service Connect name, or appProtocol. Cannot be combined with ports."
+              },
+              "ports": {
+                "type": "array",
+                "description": "Port mappings. Mutually exclusive with port. The same containerPort cannot appear twice, even with different protocols.",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "containerPort"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "containerPort": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 65535
+                    },
+                    "name": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9_][a-z0-9_-]{0,63}$",
+                      "description": "Port mapping name, referenced by a Service Connect portName. Up to 64 characters: lowercase letters, digits, '_' and '-', not starting with '-'."
+                    },
+                    "protocol": {
+                      "type": "string",
+                      "enum": [
+                        "TCP",
+                        "UDP",
+                        "tcp",
+                        "udp"
+                      ],
+                      "default": "TCP"
+                    },
+                    "appProtocol": {
+                      "type": "string",
+                      "enum": [
+                        "HTTP",
+                        "HTTP2",
+                        "GRPC",
+                        "http",
+                        "http2",
+                        "grpc"
+                      ],
+                      "description": "Service Connect application protocol. Only applies to Service Connect."
+                    }
+                  }
+                }
               },
               "command": {
                 "type": "array",
