@@ -97,32 +97,63 @@ fn container_to_spec(
         });
     }
 
-    let linux_parameters = match cd.linux_parameters().and_then(|lp| lp.capabilities()) {
+    let linux_parameters = match cd.linux_parameters() {
         None => None,
-        Some(c) => {
-            if !c.add().is_empty() {
+        Some(lp) => {
+            // Refuse any non-capabilities LinuxParameters field rather than
+            // silently dropping it on export (same lossless-or-refuse policy as
+            // capabilities.add and unsupported volume types).
+            let unsupported_field = if !lp.devices().is_empty() {
+                Some("devices")
+            } else if lp.init_process_enabled() == Some(true) {
+                Some("initProcessEnabled")
+            } else if lp.shared_memory_size().is_some() {
+                Some("sharedMemorySize")
+            } else if !lp.tmpfs().is_empty() {
+                Some("tmpfs")
+            } else if lp.max_swap().is_some() {
+                Some("maxSwap")
+            } else if lp.swappiness().is_some() {
+                Some("swappiness")
+            } else {
+                None
+            };
+            if let Some(field) = unsupported_field {
                 anyhow::bail!(
-                    "container '{}' adds Linux capabilities ({}), which this spec cannot represent. Export refused rather than silently dropping them",
+                    "container '{}' uses linuxParameters.{}, which this spec cannot represent. Export refused rather than silently dropping it",
                     name,
-                    c.add().join(", ")
+                    field
                 );
             }
-            // apply's validate() hard-rejects anything outside its known
-            // capability list, so exporting a name it does not know would
-            // produce a spec that fails on reapply with a "typo" error naming a
-            // value the user never typed.
-            for cap in c.drop() {
-                if !crate::apply::is_known_capability(cap) {
-                    anyhow::bail!(
-                        "container '{}' drops Linux capability '{}', which this spec's validation does not recognise. Export refused rather than emitting a spec that cannot be reapplied",
-                        name,
-                        cap
-                    );
+
+            match lp.capabilities() {
+                None => None,
+                Some(c) => {
+                    if !c.add().is_empty() {
+                        anyhow::bail!(
+                            "container '{}' adds Linux capabilities ({}), which this spec cannot represent. Export refused rather than silently dropping them",
+                            name,
+                            c.add().join(", ")
+                        );
+                    }
+                    // apply's validate() hard-rejects anything outside its known
+                    // capability list, so exporting a name it does not know would
+                    // produce a spec that fails on reapply with a "typo" error naming a
+                    // value the user never typed.
+                    for cap in c.drop() {
+                        if !crate::apply::is_known_capability(cap) {
+                            anyhow::bail!(
+                                "container '{}' drops Linux capability '{}', which this spec's validation does not recognise. Export refused rather than emitting a spec that cannot be reapplied",
+                                name,
+                                cap
+                            );
+                        }
+                    }
+                    Some(crate::apply::LinuxParameters {
+                        capabilities_drop: c.drop().iter().map(|s| s.to_string()).collect(),
+                    })
                 }
             }
-            Some(crate::apply::LinuxParameters {
-                capabilities_drop: c.drop().iter().map(|s| s.to_string()).collect(),
-            })
         }
     };
 
@@ -515,8 +546,8 @@ pub async fn export_to_yaml(
 mod tests {
     use super::*;
     use aws_sdk_ecs::types::{
-        ContainerCondition, ContainerDefinition, ContainerDependency, KernelCapabilities,
-        LinuxParameters, MountPoint,
+        ContainerCondition, ContainerDefinition, ContainerDependency, Device, KernelCapabilities,
+        LinuxParameters, MountPoint, Tmpfs,
     };
 
     #[test]
@@ -740,6 +771,164 @@ mod tests {
         assert!(
             container_to_spec(&cd).is_err(),
             "capabilities.add is not representable, so export must refuse rather than drop it"
+        );
+    }
+
+    #[test]
+    fn linux_parameters_devices_refuses_export() {
+        let cd = ContainerDefinition::builder()
+            .name("gpu-worker")
+            .image("app:latest")
+            .linux_parameters(
+                LinuxParameters::builder()
+                    .devices(Device::builder().host_path("/dev/xvda").build().unwrap())
+                    .build(),
+            )
+            .build();
+        let err = container_to_spec(&cd).unwrap_err().to_string();
+        assert!(err.contains("gpu-worker"), "unexpected error: {err}");
+        assert!(
+            err.contains("linuxParameters.devices"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn linux_parameters_init_process_enabled_refuses_export() {
+        let cd = ContainerDefinition::builder()
+            .name("web")
+            .image("app:latest")
+            .linux_parameters(
+                LinuxParameters::builder()
+                    .init_process_enabled(true)
+                    .build(),
+            )
+            .build();
+        let err = container_to_spec(&cd).unwrap_err().to_string();
+        assert!(err.contains("web"), "unexpected error: {err}");
+        assert!(
+            err.contains("linuxParameters.initProcessEnabled"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn linux_parameters_shared_memory_size_refuses_export() {
+        let cd = ContainerDefinition::builder()
+            .name("chrome")
+            .image("app:latest")
+            .linux_parameters(LinuxParameters::builder().shared_memory_size(256).build())
+            .build();
+        let err = container_to_spec(&cd).unwrap_err().to_string();
+        assert!(err.contains("chrome"), "unexpected error: {err}");
+        assert!(
+            err.contains("linuxParameters.sharedMemorySize"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn linux_parameters_tmpfs_refuses_export() {
+        // Also covers the case where capabilities.drop is present alongside an
+        // unsupported LinuxParameters field: the export must still refuse.
+        let cd = ContainerDefinition::builder()
+            .name("api")
+            .image("app:latest")
+            .linux_parameters(
+                LinuxParameters::builder()
+                    .capabilities(KernelCapabilities::builder().drop("ALL").build())
+                    .tmpfs(
+                        Tmpfs::builder()
+                            .container_path("/tmp")
+                            .size(64)
+                            .build()
+                            .unwrap(),
+                    )
+                    .build(),
+            )
+            .build();
+        let err = container_to_spec(&cd).unwrap_err().to_string();
+        assert!(err.contains("api"), "unexpected error: {err}");
+        assert!(
+            err.contains("linuxParameters.tmpfs"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn linux_parameters_max_swap_refuses_export() {
+        let cd = ContainerDefinition::builder()
+            .name("batch")
+            .image("app:latest")
+            .linux_parameters(LinuxParameters::builder().max_swap(512).build())
+            .build();
+        let err = container_to_spec(&cd).unwrap_err().to_string();
+        assert!(err.contains("batch"), "unexpected error: {err}");
+        assert!(
+            err.contains("linuxParameters.maxSwap"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn linux_parameters_swappiness_refuses_export() {
+        let cd = ContainerDefinition::builder()
+            .name("cache")
+            .image("app:latest")
+            .linux_parameters(LinuxParameters::builder().swappiness(10).build())
+            .build();
+        let err = container_to_spec(&cd).unwrap_err().to_string();
+        assert!(err.contains("cache"), "unexpected error: {err}");
+        assert!(
+            err.contains("linuxParameters.swappiness"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn linux_parameters_absent_empty_and_capabilities_drop_only_still_export() {
+        let absent = ContainerDefinition::builder()
+            .name("app")
+            .image("app:latest")
+            .build();
+        let absent_spec = container_to_spec(&absent).expect("absent linuxParameters should export");
+        assert!(absent_spec.linux_parameters.is_none());
+
+        let empty = ContainerDefinition::builder()
+            .name("app")
+            .image("app:latest")
+            .linux_parameters(LinuxParameters::builder().build())
+            .build();
+        let empty_spec = container_to_spec(&empty).expect("empty linuxParameters should export");
+        assert!(empty_spec.linux_parameters.is_none());
+
+        let init_false = ContainerDefinition::builder()
+            .name("app")
+            .image("app:latest")
+            .linux_parameters(
+                LinuxParameters::builder()
+                    .init_process_enabled(false)
+                    .build(),
+            )
+            .build();
+        let init_false_spec =
+            container_to_spec(&init_false).expect("initProcessEnabled=false should export");
+        assert!(init_false_spec.linux_parameters.is_none());
+
+        let drop_only = ContainerDefinition::builder()
+            .name("app")
+            .image("app:latest")
+            .linux_parameters(
+                LinuxParameters::builder()
+                    .capabilities(KernelCapabilities::builder().drop("ALL").build())
+                    .build(),
+            )
+            .build();
+        let drop_spec =
+            container_to_spec(&drop_only).expect("capabilities.drop-only should export");
+        assert_eq!(
+            drop_spec.linux_parameters.unwrap().capabilities_drop,
+            vec!["ALL".to_string()]
         );
     }
 
