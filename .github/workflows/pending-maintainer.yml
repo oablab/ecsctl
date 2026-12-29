@@ -43,12 +43,19 @@ jobs:
             const CLOSING = 'closing-soon';
             const EXEMPT_LABEL = 'no-auto-close';
             const MARKER_RE = /<!--\s*ecsctl-stale-contributor-check\b([^>]*)-->/;
+            const TRUSTED_MARKER_AUTHOR = 'github-actions[bot]';
             const MARKER_LOOKBACK_MS = 10 * 60 * 1000;
 
             function parseMarker(comments, closingAt) {
               const minTime = closingAt.getTime() - MARKER_LOOKBACK_MS;
               const matches = comments
-                .filter(c => c.body && MARKER_RE.test(c.body) && new Date(c.created_at).getTime() >= minTime);
+                .filter(
+                  c =>
+                    c.body &&
+                    MARKER_RE.test(c.body) &&
+                    c.user?.login === TRUSTED_MARKER_AUTHOR &&
+                    new Date(c.created_at).getTime() >= minTime
+                );
               const latest = matches.pop();
               if (!latest) return { headSha: null, closeAt: null };
               const attrs = latest.body.match(MARKER_RE)?.[1] || '';
@@ -115,6 +122,7 @@ jobs:
               // review-thread reply, head SHA change / force-push, or synchronize event) since the label
               // was applied. Any author response clears closing-soon AND restarts the pending-contributor
               // clock so all exit paths (draft, conflicts, CI red, maintainer-last) get a fresh 24h window.
+              let authorPushedAfterClosingAt = null;
               if (labels.includes(CLOSING)) {
                 const events = await github.paginate(github.rest.issues.listEvents, {
                   ...context.repo,
@@ -152,10 +160,12 @@ jobs:
 
                   if (!activityReason && marker.headSha && pr.head.sha !== marker.headSha) {
                     activityReason = `head-sha-changed (${marker.headSha.slice(0, 7)} -> ${pr.head.sha.slice(0, 7)})`;
+                    authorPushedAfterClosingAt = closingAt;
                   }
 
                   if (!activityReason && events.some(e => e.event === 'head_ref_force_pushed' && new Date(e.created_at) > closingAt)) {
                     activityReason = 'force-push';
+                    authorPushedAfterClosingAt = closingAt;
                   }
 
                   if (
@@ -165,6 +175,7 @@ jobs:
                     context.payload.pull_request?.number === prNumber
                   ) {
                     activityReason = 'synchronize';
+                    authorPushedAfterClosingAt = closingAt;
                   }
 
                   if (!activityReason && !marker.headSha) {
@@ -181,6 +192,7 @@ jobs:
                     });
                     if (authorCommitted) {
                       activityReason = 'commit (no-marker fallback)';
+                      authorPushedAfterClosingAt = closingAt;
                     }
                   }
 
@@ -284,11 +296,15 @@ jobs:
               ].sort((a, b) => a.at - b.at);
               // If there are human events, check who acted last.
               // Last event by someone other than author = ball is with contributor, skip
-              // (covers formal CHANGES_REQUESTED reviews without an issue comment).
+              // (covers formal CHANGES_REQUESTED reviews without an issue comment),
+              // UNLESS the author pushed new commits after closing-soon was applied and no
+              // non-author human has commented/reviewed since closing-soon.
               // No human events = new PR awaiting first review, fall through.
               if (humanEvents.length > 0) {
-                const lastActor = humanEvents[humanEvents.length - 1].login;
-                if (lastActor !== pr.user.login) continue;
+                const lastEvent = humanEvents[humanEvents.length - 1];
+                const pushedClearsPriorMaintainerBall =
+                  authorPushedAfterClosingAt !== null && lastEvent.at <= authorPushedAfterClosingAt.getTime();
+                if (lastEvent.login !== pr.user.login && !pushedClearsPriorMaintainerBall) continue;
               }
 
               // All conditions met: not draft, no conflicts, CI green, awaiting maintainer
