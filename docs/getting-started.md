@@ -302,6 +302,53 @@ spec:
   command: ["sh", "-c", "exec my-app serve"]   # optional: override container command
 ```
 
+### Ports
+
+`port: 80` registers one TCP port mapping. For several ports, UDP, a Service
+Connect port name, or an `appProtocol`, use `ports` on an entry of
+`spec.containers[]` instead. `port` and `ports` cannot be combined on the same
+container.
+
+```yaml
+spec:
+  cpu: "512"
+  memory: "1024"
+  containers:
+    - name: app
+      image: my-app:latest
+      ports:
+        - containerPort: 8080
+          name: http            # referenced by a Service Connect portName
+          appProtocol: HTTP     # HTTP, HTTP2 or GRPC (Service Connect only)
+        - containerPort: 9090
+          name: metrics
+        - containerPort: 5353
+          protocol: UDP         # TCP (default) or UDP
+```
+
+- `name`: up to 64 characters of lowercase letters, digits, `_` and `-`; it
+  cannot start with `-`.
+- `appProtocol` applies to TCP ports only; setting it on a `protocol: UDP`
+  port is rejected.
+- The same `containerPort` cannot be listed twice, even with different
+  protocols (ECS rejects it).
+- Containers in one task share a network namespace, so two containers cannot
+  declare the same port with the same protocol (`port: N` counts as TCP).
+  `apply` rejects this before registering anything. TCP 53 in one container and
+  UDP 53 in another is allowed. Only ports declared in the spec are checked:
+  a port the image listens on without declaring it, or one used by the Service
+  Connect proxy ECS injects, is not visible to this check.
+- `hostPort` is not part of the spec. On Fargate it must equal `containerPort`
+  or be omitted, so ecsctl always omits it.
+- `export` writes `port: N` for a single plain TCP mapping and a `ports` list
+  for anything else, so a service with a named port round-trips through
+  `export` → `apply` without losing the name. A mapping it cannot represent
+  (`containerPortRange`, or a `hostPort` different from `containerPort`) makes
+  `export` fail instead of dropping it.
+- `ecsctl update` goes through `export`, so a service exported with `ports`
+  uses the `containers[]` form and `--set spec.image=...` does not apply to it.
+  Edit the exported YAML and `apply` it instead.
+
 ## How `cp` and `sync` work
 
 ```

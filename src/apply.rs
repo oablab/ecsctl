@@ -169,6 +169,76 @@ impl MountPointSpec {
     }
 }
 
+/// Transport protocol of a port mapping.
+///
+/// Typed rather than a free-form String: ECS documents that "any other
+/// specified value" is silently treated as `tcp`, so a typo such as `ucp`
+/// would register a TCP mapping and report success. Upper case matches the
+/// other enums in this spec (`condition: SUCCESS`, `transitEncryption:
+/// ENABLED`); lower case is accepted too because the ECS API spells it that
+/// way and that is what people copy from.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum PortProtocol {
+    #[default]
+    #[serde(alias = "tcp")]
+    Tcp,
+    #[serde(alias = "udp")]
+    Udp,
+}
+
+/// Service Connect application protocol of a port mapping.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum PortAppProtocol {
+    #[serde(alias = "http")]
+    Http,
+    #[serde(alias = "http2")]
+    Http2,
+    #[serde(alias = "grpc")]
+    Grpc,
+}
+
+/// One entry of a container's `ports` list.
+///
+/// ```yaml
+/// ports:
+///   - containerPort: 8080
+///     name: http            # referenced by a Service Connect portName
+///     appProtocol: HTTP
+///   - containerPort: 5353
+///     protocol: UDP
+/// ```
+///
+/// `hostPort` is deliberately absent: on Fargate (`awsvpc`) it must equal
+/// `containerPort` or be omitted, so there is nothing to choose.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PortSpec {
+    pub container_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "is_tcp")]
+    pub protocol: PortProtocol,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_protocol: Option<PortAppProtocol>,
+}
+
+fn is_tcp(p: &PortProtocol) -> bool {
+    *p == PortProtocol::Tcp
+}
+
+/// ECS port mapping `name` rules (API_PortMapping): up to 64 characters,
+/// lowercase letters, digits, `_` and `-`, and it cannot start with `-`.
+pub fn is_valid_port_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ContainerSpec {
@@ -178,6 +248,11 @@ pub struct ContainerSpec {
     pub essential: bool,
     #[serde(default, skip_serializing_if = "is_zero_port")]
     pub port: u16,
+    /// Full port mapping list, for what the `port` shorthand cannot express:
+    /// several ports, UDP, a Service Connect `name`, or `appProtocol`. Mutually
+    /// exclusive with `port`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<PortSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -531,6 +606,8 @@ impl ServiceSpec {
                 spec.volumes.iter().map(|v| v.name.as_str()).collect();
 
             for cs in containers {
+                validate_ports(cs)?;
+
                 if let Some(ref lp) = cs.linux_parameters {
                     for cap in &lp.capabilities_drop {
                         if !VALID_CAPABILITIES.contains(&cap.as_str()) {
@@ -615,6 +692,8 @@ impl ServiceSpec {
                 }
             }
 
+            validate_cross_container_ports(containers)?;
+
             // Cycle detection. Self-reference is caught above; this catches
             // the longer loops (A waits on B, B waits on A), which ECS also
             // rejects but only at RegisterTaskDefinition, and which are much
@@ -691,6 +770,105 @@ impl ServiceSpec {
     }
 }
 
+/// Local checks for a container's `port` / `ports`, so mistakes are reported
+/// against the spec line that caused them instead of as a RegisterTaskDefinition
+/// error naming the whole request.
+fn validate_ports(cs: &ContainerSpec) -> Result<()> {
+    if cs.ports.is_empty() {
+        return Ok(());
+    }
+    if cs.port != 0 {
+        anyhow::bail!(
+            "container '{}' sets both port and ports: use one or the other (ports can express everything port can)",
+            cs.name
+        );
+    }
+
+    let mut seen_ports = std::collections::HashSet::with_capacity(cs.ports.len());
+    for p in &cs.ports {
+        if p.container_port == 0 {
+            anyhow::bail!(
+                "container '{}' has a ports entry with containerPort 0: expected 1-65535",
+                cs.name
+            );
+        }
+        // appProtocol selects the Service Connect layer-7 proxy handling
+        // (HTTP/HTTP2/gRPC), which only exists for TCP ports.
+        if p.protocol == PortProtocol::Udp && p.app_protocol.is_some() {
+            anyhow::bail!(
+                "container '{}' port {} sets appProtocol on a UDP mapping: appProtocol applies only to TCP ports, so remove it or change protocol to TCP",
+                cs.name,
+                p.container_port
+            );
+        }
+        // Checked against the ECS API reference: "You can't expose the same
+        // container port for multiple protocols." So the check is on the port
+        // alone, not on the (port, protocol) pair.
+        if !seen_ports.insert(p.container_port) {
+            anyhow::bail!(
+                "container '{}' lists containerPort {} more than once in ports: ECS does not allow the same container port to be mapped twice, even with different protocols",
+                cs.name,
+                p.container_port
+            );
+        }
+        if let Some(ref name) = p.name {
+            if !is_valid_port_name(name) {
+                anyhow::bail!(
+                    "container '{}' port {} has invalid name '{}': ECS allows up to 64 characters of lowercase letters, digits, '_' and '-', and the name cannot start with '-'",
+                    cs.name,
+                    p.container_port,
+                    name
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Containers in one task share a network namespace (`awsvpc`), so two of them
+/// cannot listen on the same port with the same protocol: the second bind
+/// fails when the task starts, which shows up as a task that keeps restarting
+/// rather than as an apply error. TCP and UDP sockets are separate, so the same
+/// number with different protocols is allowed here. (The one-container rule in
+/// `validate_ports` is stricter because ECS itself enforces it.)
+///
+/// Only ports declared in the spec are visible. A port the image listens on
+/// without declaring it, or one used by the Service Connect proxy that ECS
+/// injects, cannot be checked here.
+fn validate_cross_container_ports(containers: &[ContainerSpec]) -> Result<()> {
+    let mut owners: HashMap<(u16, PortProtocol), &str> = HashMap::new();
+    for cs in containers {
+        let mut declared: Vec<(u16, PortProtocol)> = cs
+            .ports
+            .iter()
+            .map(|p| (p.container_port, p.protocol))
+            .collect();
+        // The `port` shorthand is a TCP mapping.
+        if cs.port != 0 {
+            declared.push((cs.port, PortProtocol::Tcp));
+        }
+        for key in declared {
+            match owners.insert(key, cs.name.as_str()) {
+                Some(other) if other != cs.name => {
+                    let proto = match key.1 {
+                        PortProtocol::Tcp => "TCP",
+                        PortProtocol::Udp => "UDP",
+                    };
+                    anyhow::bail!(
+                        "containers '{}' and '{}' both declare {} port {}: containers in one task share a network namespace, so the second one fails to bind and the task keeps restarting",
+                        other,
+                        cs.name,
+                        proto,
+                        key.0
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 fn default_arch() -> String {
     "X86_64".to_string()
 }
@@ -744,7 +922,7 @@ fn set_yaml_field(root: &mut serde_yaml::Value, path: &str, value: &str) -> Resu
     Ok(())
 }
 
-fn build_container_def(
+pub(crate) fn build_container_def(
     cs: &ContainerSpec,
     service_name: &str,
     region: &str,
@@ -814,7 +992,28 @@ fn build_container_def(
         );
     }
 
-    if cs.port > 0 {
+    if !cs.ports.is_empty() {
+        for p in &cs.ports {
+            let protocol = match p.protocol {
+                PortProtocol::Tcp => aws_sdk_ecs::types::TransportProtocol::Tcp,
+                PortProtocol::Udp => aws_sdk_ecs::types::TransportProtocol::Udp,
+            };
+            let mut pm = aws_sdk_ecs::types::PortMapping::builder()
+                .container_port(p.container_port as i32)
+                .protocol(protocol);
+            if let Some(ref name) = p.name {
+                pm = pm.name(name);
+            }
+            if let Some(app) = p.app_protocol {
+                pm = pm.app_protocol(match app {
+                    PortAppProtocol::Http => aws_sdk_ecs::types::ApplicationProtocol::Http,
+                    PortAppProtocol::Http2 => aws_sdk_ecs::types::ApplicationProtocol::Http2,
+                    PortAppProtocol::Grpc => aws_sdk_ecs::types::ApplicationProtocol::Grpc,
+                });
+            }
+            builder = builder.port_mappings(pm.build());
+        }
+    } else if cs.port > 0 {
         builder = builder.port_mappings(
             aws_sdk_ecs::types::PortMapping::builder()
                 .container_port(cs.port as i32)
@@ -926,6 +1125,7 @@ pub async fn run_from_string(
             image: spec.spec.image.clone(),
             essential: true,
             port: spec.spec.port,
+            ports: Vec::new(),
             command: spec.spec.command.clone(),
             entry_point: None,
             env: spec.spec.env.clone(),
@@ -2046,4 +2246,280 @@ fn test_validate_accepts_valid_depends_on_and_mount_points() {
     );
     let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
     assert!(spec.validate().is_ok());
+}
+
+#[cfg(test)]
+fn ports_yaml(ports_block: &str) -> String {
+    format!(
+        r#"
+apiVersion: ecsctl/v1
+kind: Service
+metadata:
+  name: ports-app
+  cluster: test-cluster
+spec:
+  cpu: "512"
+  memory: "1024"
+  containers:
+    - name: app
+      image: app:latest
+      {ports_block}
+"#
+    )
+}
+
+#[test]
+fn test_ports_register_every_mapping_with_name_protocol_and_app_protocol() {
+    let yaml = ports_yaml(
+        "ports:\n        - containerPort: 8080\n          name: http\n          appProtocol: HTTP\n        - containerPort: 9090\n          name: metrics\n        - containerPort: 5353\n          protocol: UDP",
+    );
+    let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+    spec.validate().unwrap();
+
+    let cs = &spec.spec.containers.as_ref().unwrap()[0];
+    let cd = build_container_def(cs, "ports-app", "us-east-1").unwrap();
+    let pms = cd.port_mappings();
+    assert_eq!(pms.len(), 3);
+
+    assert_eq!(pms[0].container_port(), Some(8080));
+    assert_eq!(pms[0].name(), Some("http"));
+    assert_eq!(
+        pms[0].app_protocol(),
+        Some(&aws_sdk_ecs::types::ApplicationProtocol::Http)
+    );
+    assert_eq!(
+        pms[0].protocol(),
+        Some(&aws_sdk_ecs::types::TransportProtocol::Tcp)
+    );
+
+    assert_eq!(pms[1].container_port(), Some(9090));
+    assert_eq!(pms[1].name(), Some("metrics"));
+    assert_eq!(pms[1].app_protocol(), None);
+
+    assert_eq!(pms[2].container_port(), Some(5353));
+    assert_eq!(pms[2].name(), None);
+    assert_eq!(
+        pms[2].protocol(),
+        Some(&aws_sdk_ecs::types::TransportProtocol::Udp)
+    );
+}
+
+#[test]
+fn test_port_shorthand_still_registers_one_tcp_mapping() {
+    let yaml = ports_yaml("port: 8080");
+    let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+    spec.validate().unwrap();
+    let cs = &spec.spec.containers.as_ref().unwrap()[0];
+    let cd = build_container_def(cs, "ports-app", "us-east-1").unwrap();
+    let pms = cd.port_mappings();
+    assert_eq!(pms.len(), 1);
+    assert_eq!(pms[0].container_port(), Some(8080));
+    assert_eq!(pms[0].name(), None);
+    assert_eq!(
+        pms[0].protocol(),
+        Some(&aws_sdk_ecs::types::TransportProtocol::Tcp)
+    );
+}
+
+#[test]
+fn test_ports_accept_lowercase_protocol_spellings() {
+    let yaml = ports_yaml(
+        "ports:\n        - containerPort: 5353\n          protocol: udp\n        - containerPort: 8081\n          protocol: tcp\n          appProtocol: grpc",
+    );
+    let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+    let ports = &spec.spec.containers.as_ref().unwrap()[0].ports;
+    assert_eq!(ports[0].protocol, PortProtocol::Udp);
+    assert_eq!(ports[1].protocol, PortProtocol::Tcp);
+    assert_eq!(ports[1].app_protocol, Some(PortAppProtocol::Grpc));
+    spec.validate().unwrap();
+}
+
+#[test]
+fn test_validate_rejects_app_protocol_on_a_udp_port() {
+    // Both spellings of the protocol, and a different appProtocol each time.
+    for (proto, app) in [("UDP", "GRPC"), ("udp", "http"), ("UDP", "HTTP2")] {
+        let yaml = ports_yaml(&format!(
+            "ports:\n        - containerPort: 5354\n          protocol: {proto}\n          appProtocol: {app}"
+        ));
+        let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+        let err = spec.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("appProtocol on a UDP mapping") && err.contains("5354"),
+            "{proto}+{app}: error was: {err}"
+        );
+    }
+}
+
+#[test]
+fn test_validate_accepts_app_protocol_on_tcp_ports() {
+    // Explicit TCP and the TCP default both take an appProtocol.
+    let yaml = ports_yaml(
+        "ports:\n        - containerPort: 8080\n          appProtocol: HTTP\n        - containerPort: 8081\n          protocol: TCP\n          appProtocol: HTTP2\n        - containerPort: 8082\n          appProtocol: GRPC",
+    );
+    let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+    spec.validate().unwrap();
+}
+
+#[test]
+fn test_ports_rejects_unknown_protocol() {
+    // ECS silently treats an unrecognised protocol as tcp, so this must fail
+    // at parse time rather than register the wrong mapping.
+    let yaml = ports_yaml("ports:\n        - containerPort: 80\n          protocol: SCTP");
+    assert!(serde_yaml::from_str::<ServiceSpec>(&yaml).is_err());
+}
+
+#[test]
+fn test_ports_rejects_host_port_field() {
+    let yaml = ports_yaml("ports:\n        - containerPort: 80\n          hostPort: 80");
+    assert!(serde_yaml::from_str::<ServiceSpec>(&yaml).is_err());
+}
+
+#[test]
+fn test_validate_rejects_port_and_ports_together() {
+    let yaml = ports_yaml("port: 80\n      ports:\n        - containerPort: 8080");
+    let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+    let err = spec.validate().unwrap_err().to_string();
+    assert!(err.contains("both port and ports"), "error was: {err}");
+}
+
+#[test]
+fn test_validate_rejects_container_port_zero_in_ports() {
+    let yaml = ports_yaml("ports:\n        - containerPort: 0");
+    let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+    let err = spec.validate().unwrap_err().to_string();
+    assert!(err.contains("containerPort 0"), "error was: {err}");
+}
+
+#[test]
+fn test_validate_rejects_same_container_port_with_two_protocols() {
+    let yaml = ports_yaml(
+        "ports:\n        - containerPort: 53\n        - containerPort: 53\n          protocol: UDP",
+    );
+    let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+    let err = spec.validate().unwrap_err().to_string();
+    assert!(err.contains("more than once"), "error was: {err}");
+}
+
+#[test]
+fn test_validate_rejects_invalid_port_names() {
+    for bad in ["HTTP", "-http", "has space", "dot.ted", ""] {
+        let yaml = ports_yaml(&format!(
+            "ports:\n        - containerPort: 80\n          name: \"{bad}\""
+        ));
+        let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+        let err = spec.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("invalid name"),
+            "name {bad:?}: error was: {err}"
+        );
+    }
+    let too_long = "a".repeat(65);
+    let yaml = ports_yaml(&format!(
+        "ports:\n        - containerPort: 80\n          name: {too_long}"
+    ));
+    let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+    assert!(
+        spec.validate().is_err(),
+        "65-character name must be rejected"
+    );
+}
+
+#[test]
+fn test_validate_accepts_boundary_port_names() {
+    for good in ["h", "_x", "a-b_c9", &"a".repeat(64)] {
+        let yaml = ports_yaml(&format!(
+            "ports:\n        - containerPort: 80\n          name: {good}"
+        ));
+        let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+        spec.validate()
+            .unwrap_or_else(|e| panic!("name {good:?} should be accepted: {e}"));
+    }
+}
+
+#[cfg(test)]
+fn two_container_yaml(app_ports: &str, proxy_ports: &str) -> String {
+    format!(
+        r#"
+apiVersion: ecsctl/v1
+kind: Service
+metadata:
+  name: shared-net
+  cluster: test-cluster
+spec:
+  cpu: "512"
+  memory: "1024"
+  containers:
+    - name: app
+      image: app:latest
+      {app_ports}
+    - name: proxy
+      image: proxy:latest
+      {proxy_ports}
+"#
+    )
+}
+
+#[test]
+fn test_validate_rejects_same_tcp_port_in_two_containers() {
+    let yaml = two_container_yaml(
+        "ports:\n        - containerPort: 8080",
+        "ports:\n        - containerPort: 8080",
+    );
+    let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+    let err = spec.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("'app'") && err.contains("'proxy'") && err.contains("TCP port 8080"),
+        "error was: {err}"
+    );
+}
+
+#[test]
+fn test_validate_rejects_same_udp_port_in_two_containers() {
+    let yaml = two_container_yaml(
+        "ports:\n        - containerPort: 5353\n          protocol: UDP",
+        "ports:\n        - containerPort: 5353\n          protocol: udp",
+    );
+    let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+    let err = spec.validate().unwrap_err().to_string();
+    assert!(err.contains("UDP port 5353"), "error was: {err}");
+}
+
+#[test]
+fn test_validate_counts_the_port_shorthand_as_tcp() {
+    // port: N in one container against ports[] in another, and port against port.
+    let yaml = two_container_yaml("port: 8080", "ports:\n        - containerPort: 8080");
+    let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+    assert!(spec.validate().is_err());
+
+    let yaml = two_container_yaml("port: 8080", "port: 8080");
+    let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+    assert!(spec.validate().is_err());
+}
+
+#[test]
+fn test_validate_allows_same_number_with_different_protocols_across_containers() {
+    let yaml = two_container_yaml(
+        "ports:\n        - containerPort: 53",
+        "ports:\n        - containerPort: 53\n          protocol: UDP",
+    );
+    let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+    spec.validate().expect("TCP and UDP sockets do not collide");
+
+    // The shorthand is TCP, so it does not collide with a UDP mapping either.
+    let yaml = two_container_yaml(
+        "port: 53",
+        "ports:\n        - containerPort: 53\n          protocol: UDP",
+    );
+    let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+    spec.validate().unwrap();
+}
+
+#[test]
+fn test_validate_allows_distinct_ports_across_containers() {
+    let yaml = two_container_yaml(
+        "ports:\n        - containerPort: 8080\n        - containerPort: 9090",
+        "ports:\n        - containerPort: 9901",
+    );
+    let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+    spec.validate().unwrap();
 }

@@ -16,6 +16,114 @@ fn container_uses_new_fields(cd: &aws_sdk_ecs::types::ContainerDefinition) -> bo
         || !cd.depends_on().is_empty()
         || cd.linux_parameters().is_some()
         || !cd.mount_points().is_empty()
+        || !port_mappings_are_simple(cd)
+}
+
+/// Whether the container's port mappings fit the flat `port: N` shorthand:
+/// none, or exactly one plain TCP mapping with nothing but a container port.
+///
+/// Anything else (a second mapping, UDP, a `name`, an `appProtocol`) cannot be
+/// written as `port`, so the container has to export through `containers[]`
+/// with a `ports` list. Gating on this keeps simple services exporting exactly
+/// as before. It also matters for correctness: a single container whose only
+/// mapping carries a Service Connect `name` would otherwise take the flat
+/// branch, which reads nothing but the port number, and the name would be
+/// dropped on reapply.
+fn port_mappings_are_simple(cd: &aws_sdk_ecs::types::ContainerDefinition) -> bool {
+    use aws_sdk_ecs::types::TransportProtocol;
+    match cd.port_mappings() {
+        [] => true,
+        [pm] => {
+            pm.container_port().is_some()
+                && pm.name().is_none()
+                && pm.app_protocol().is_none()
+                && pm.container_port_range().is_none()
+                && matches!(pm.protocol(), None | Some(TransportProtocol::Tcp))
+                && pm
+                    .host_port()
+                    .is_none_or(|h| h == 0 || Some(h) == pm.container_port())
+        }
+        _ => false,
+    }
+}
+
+/// Read a container's port mappings into `(port, ports)`: the shorthand when
+/// it is enough, otherwise the full list. Refuses what the spec cannot hold
+/// instead of dropping it, like the rest of this module.
+fn port_specs(
+    container: &str,
+    cd: &aws_sdk_ecs::types::ContainerDefinition,
+) -> Result<(u16, Vec<crate::apply::PortSpec>)> {
+    use crate::apply::{PortAppProtocol, PortProtocol, PortSpec};
+    use aws_sdk_ecs::types::{ApplicationProtocol, TransportProtocol};
+
+    if port_mappings_are_simple(cd) {
+        let port = cd
+            .port_mappings()
+            .first()
+            .and_then(|p| p.container_port())
+            .unwrap_or(0) as u16;
+        return Ok((port, Vec::new()));
+    }
+
+    let mut ports = Vec::new();
+    for pm in cd.port_mappings() {
+        if let Some(range) = pm.container_port_range() {
+            anyhow::bail!(
+                "container '{container}' uses containerPortRange '{range}', which this spec cannot represent. Export refused rather than silently dropping it"
+            );
+        }
+        let container_port = pm.container_port().with_context(|| {
+            format!("container '{container}' has a port mapping without a containerPort")
+        })?;
+        let container_port = u16::try_from(container_port)
+            .ok()
+            .filter(|p| *p != 0)
+            .with_context(|| {
+                format!(
+                    "container '{container}' has containerPort {container_port}, outside 1-65535"
+                )
+            })?;
+        if let Some(host) = pm.host_port() {
+            if host != 0 && host != i32::from(container_port) {
+                anyhow::bail!(
+                    "container '{container}' maps containerPort {container_port} to hostPort {host}, which this spec cannot represent. Export refused rather than silently resetting hostPort"
+                );
+            }
+        }
+        let protocol = match pm.protocol() {
+            None | Some(TransportProtocol::Tcp) => PortProtocol::Tcp,
+            Some(TransportProtocol::Udp) => PortProtocol::Udp,
+            Some(other) => anyhow::bail!(
+                "container '{container}' port {container_port} uses protocol '{}', which this spec cannot represent",
+                other.as_str()
+            ),
+        };
+        let app_protocol = match pm.app_protocol() {
+            None => None,
+            Some(ApplicationProtocol::Http) => Some(PortAppProtocol::Http),
+            Some(ApplicationProtocol::Http2) => Some(PortAppProtocol::Http2),
+            Some(ApplicationProtocol::Grpc) => Some(PortAppProtocol::Grpc),
+            Some(other) => anyhow::bail!(
+                "container '{container}' port {container_port} uses appProtocol '{}', which this spec cannot represent",
+                other.as_str()
+            ),
+        };
+        // apply refuses appProtocol on a UDP mapping, so exporting one would
+        // produce a spec that cannot be reapplied.
+        if protocol == PortProtocol::Udp && app_protocol.is_some() {
+            anyhow::bail!(
+                "container '{container}' port {container_port} sets appProtocol on a UDP mapping, which this spec cannot represent. Export refused rather than emitting a spec that apply rejects"
+            );
+        }
+        ports.push(PortSpec {
+            container_port,
+            name: pm.name().map(|n| n.to_string()),
+            protocol,
+            app_protocol,
+        });
+    }
+    Ok((0, ports))
 }
 
 /// Convert one ECS container definition into a `ContainerSpec`.
@@ -50,11 +158,7 @@ fn container_to_spec(
         .and_then(|opts| opts.get("awslogs-group"))
         .map(|s| s.to_string());
 
-    let port = cd
-        .port_mappings()
-        .first()
-        .map(|p| p.container_port().unwrap_or(0) as u16)
-        .unwrap_or(0);
+    let (port, ports) = port_specs(&name, cd)?;
 
     let vec_or_none = |v: &[String]| -> Option<Vec<String>> {
         if v.is_empty() {
@@ -180,6 +284,7 @@ fn container_to_spec(
         image: cd.image().unwrap_or("?").to_string(),
         essential: cd.essential().unwrap_or(true),
         port,
+        ports,
         command: vec_or_none(cd.command()),
         entry_point: vec_or_none(cd.entry_point()),
         env,
@@ -945,5 +1050,198 @@ mod tests {
             )
             .build();
         assert!(container_uses_new_fields(&cd));
+    }
+
+    fn pm(port: i32) -> aws_sdk_ecs::types::builders::PortMappingBuilder {
+        aws_sdk_ecs::types::PortMapping::builder().container_port(port)
+    }
+
+    fn container_with(
+        mappings: Vec<aws_sdk_ecs::types::PortMapping>,
+    ) -> aws_sdk_ecs::types::ContainerDefinition {
+        let mut b = ContainerDefinition::builder()
+            .name("app")
+            .image("app:latest");
+        for m in mappings {
+            b = b.port_mappings(m);
+        }
+        b.build()
+    }
+
+    #[test]
+    fn test_plain_single_tcp_port_keeps_the_flat_form() {
+        let cd = container_with(vec![pm(8080)
+            .protocol(aws_sdk_ecs::types::TransportProtocol::Tcp)
+            .host_port(8080)
+            .build()]);
+        assert!(!container_uses_new_fields(&cd));
+        let spec = container_to_spec(&cd).unwrap();
+        assert_eq!(spec.port, 8080);
+        assert!(spec.ports.is_empty());
+    }
+
+    /// The round-trip break reported upstream in oablab/ecsctl#47: a single
+    /// container whose only mapping carries a Service Connect name must leave
+    /// the flat form, which has nowhere to put the name.
+    #[test]
+    fn test_named_port_triggers_containers_form_and_keeps_the_name() {
+        let cd = container_with(vec![pm(8080).name("http").build()]);
+        assert!(container_uses_new_fields(&cd));
+        let spec = container_to_spec(&cd).unwrap();
+        assert_eq!(spec.port, 0);
+        assert_eq!(spec.ports.len(), 1);
+        assert_eq!(spec.ports[0].name.as_deref(), Some("http"));
+    }
+
+    #[test]
+    fn test_multiple_udp_and_app_protocol_mappings_are_exported_in_order() {
+        use aws_sdk_ecs::types::{ApplicationProtocol, TransportProtocol};
+        let cd = container_with(vec![
+            pm(8080)
+                .name("http")
+                .app_protocol(ApplicationProtocol::Http2)
+                .build(),
+            pm(9090).name("metrics").build(),
+            pm(5353).protocol(TransportProtocol::Udp).build(),
+        ]);
+        assert!(container_uses_new_fields(&cd));
+        let spec = container_to_spec(&cd).unwrap();
+        let got: Vec<_> = spec
+            .ports
+            .iter()
+            .map(|p| (p.container_port, p.name.clone(), p.protocol, p.app_protocol))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    8080,
+                    Some("http".to_string()),
+                    crate::apply::PortProtocol::Tcp,
+                    Some(crate::apply::PortAppProtocol::Http2)
+                ),
+                (
+                    9090,
+                    Some("metrics".to_string()),
+                    crate::apply::PortProtocol::Tcp,
+                    None
+                ),
+                (5353, None, crate::apply::PortProtocol::Udp, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_port_range_refuses_the_export() {
+        let cd = container_with(vec![aws_sdk_ecs::types::PortMapping::builder()
+            .container_port_range("8000-8010")
+            .build()]);
+        assert!(container_uses_new_fields(&cd));
+        assert!(
+            container_to_spec(&cd).is_err(),
+            "containerPortRange is not representable, so export must refuse rather than drop it"
+        );
+    }
+
+    #[test]
+    fn test_app_protocol_on_a_udp_mapping_refuses_the_export() {
+        use aws_sdk_ecs::types::{ApplicationProtocol, TransportProtocol};
+        let cd = container_with(vec![pm(5354)
+            .protocol(TransportProtocol::Udp)
+            .app_protocol(ApplicationProtocol::Grpc)
+            .build()]);
+        assert!(container_uses_new_fields(&cd));
+        let err = container_to_spec(&cd).unwrap_err().to_string();
+        assert!(
+            err.contains("appProtocol on a UDP mapping"),
+            "error was: {err}"
+        );
+    }
+
+    #[test]
+    fn test_host_port_that_differs_from_container_port_refuses_the_export() {
+        let cd = container_with(vec![pm(8080).host_port(18080).build()]);
+        assert!(container_uses_new_fields(&cd));
+        assert!(container_to_spec(&cd).is_err());
+    }
+
+    /// Export -> serialise -> parse -> validate -> register must reproduce the
+    /// original mappings. This is the check that would have caught #47.
+    #[test]
+    fn exported_ports_round_trip_to_identical_mappings() {
+        use aws_sdk_ecs::types::{ApplicationProtocol, TransportProtocol};
+        let original = vec![
+            pm(8080)
+                .name("http")
+                .protocol(TransportProtocol::Tcp)
+                .app_protocol(ApplicationProtocol::Grpc)
+                .build(),
+            pm(5353).protocol(TransportProtocol::Udp).build(),
+        ];
+        let cd = container_with(original.clone());
+        let spec = crate::apply::ServiceSpec {
+            api_version: Some("ecsctl/v1".to_string()),
+            kind: Some("Service".to_string()),
+            metadata: crate::apply::Metadata {
+                name: "svc".to_string(),
+                cluster: "cl".to_string(),
+            },
+            spec: crate::apply::Spec {
+                image: String::new(),
+                cpu: "512".to_string(),
+                memory: "1024".to_string(),
+                arch: "X86_64".to_string(),
+                capacity: "FARGATE".to_string(),
+                desired_count: 1,
+                exec_enabled: false,
+                env: HashMap::new(),
+                secrets: HashMap::new(),
+                log_group: None,
+                execution_role_arn: None,
+                task_role_arn: None,
+                subnets: None,
+                security_groups: None,
+                assign_public_ip: false,
+                container_name: None,
+                port: 0,
+                command: None,
+                containers: Some(vec![container_to_spec(&cd).unwrap()]),
+                volumes: Vec::new(),
+            },
+        };
+
+        let yaml = serde_yaml::to_string(&spec).unwrap();
+        let reparsed: crate::apply::ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+        reparsed
+            .validate()
+            .expect("exported spec must be appliable");
+
+        let cs = &reparsed.spec.containers.as_ref().unwrap()[0];
+        let registered = crate::apply::build_container_def(cs, "svc", "us-east-1").unwrap();
+        let got: Vec<_> = registered
+            .port_mappings()
+            .iter()
+            .map(|p| {
+                (
+                    p.container_port(),
+                    p.name().map(str::to_string),
+                    p.protocol().cloned(),
+                    p.app_protocol().cloned(),
+                )
+            })
+            .collect();
+        let want: Vec<_> = original
+            .iter()
+            .map(|p| {
+                (
+                    p.container_port(),
+                    p.name().map(str::to_string),
+                    // apply always sends an explicit protocol
+                    Some(p.protocol().cloned().unwrap_or(TransportProtocol::Tcp)),
+                    p.app_protocol().cloned(),
+                )
+            })
+            .collect();
+        assert_eq!(got, want);
     }
 }
