@@ -328,6 +328,8 @@ spec:
 
 - `name`: up to 64 characters of lowercase letters, digits, `_` and `-`; it
   cannot start with `-`.
+- `appProtocol` applies to TCP ports only; setting it on a `protocol: UDP`
+  port is rejected.
 - The same `containerPort` cannot be listed twice, even with different
   protocols (ECS rejects it).
 - Containers in one task share a network namespace, so two containers cannot

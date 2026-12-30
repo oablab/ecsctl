@@ -261,7 +261,27 @@
                         "http2",
                         "grpc"
                       ],
-                      "description": "Service Connect application protocol. Only applies to Service Connect."
+                      "description": "Service Connect application protocol. Only applies to Service Connect and to TCP ports: it cannot be combined with protocol UDP."
+                    }
+                  },
+                  "if": {
+                    "required": [
+                      "protocol"
+                    ],
+                    "properties": {
+                      "protocol": {
+                        "enum": [
+                          "UDP",
+                          "udp"
+                        ]
+                      }
+                    }
+                  },
+                  "then": {
+                    "not": {
+                      "required": [
+                        "appProtocol"
+                      ]
                     }
                   }
                 }

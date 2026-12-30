@@ -109,6 +109,13 @@ fn port_specs(
                 other.as_str()
             ),
         };
+        // apply refuses appProtocol on a UDP mapping, so exporting one would
+        // produce a spec that cannot be reapplied.
+        if protocol == PortProtocol::Udp && app_protocol.is_some() {
+            anyhow::bail!(
+                "container '{container}' port {container_port} sets appProtocol on a UDP mapping, which this spec cannot represent. Export refused rather than emitting a spec that apply rejects"
+            );
+        }
         ports.push(PortSpec {
             container_port,
             name: pm.name().map(|n| n.to_string()),
@@ -944,6 +951,21 @@ mod tests {
         assert!(
             container_to_spec(&cd).is_err(),
             "containerPortRange is not representable, so export must refuse rather than drop it"
+        );
+    }
+
+    #[test]
+    fn test_app_protocol_on_a_udp_mapping_refuses_the_export() {
+        use aws_sdk_ecs::types::{ApplicationProtocol, TransportProtocol};
+        let cd = container_with(vec![pm(5354)
+            .protocol(TransportProtocol::Udp)
+            .app_protocol(ApplicationProtocol::Grpc)
+            .build()]);
+        assert!(container_uses_new_fields(&cd));
+        let err = container_to_spec(&cd).unwrap_err().to_string();
+        assert!(
+            err.contains("appProtocol on a UDP mapping"),
+            "error was: {err}"
         );
     }
 

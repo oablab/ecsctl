@@ -147,7 +147,40 @@ spec:
         - {containerPort: 8080, name: http, appProtocol: HTTP}
         - {containerPort: 9090, name: metrics}
         - {containerPort: 5353, protocol: UDP}
-        - {containerPort: 5354, protocol: udp, appProtocol: grpc}
+        - {containerPort: 5354, protocol: udp}
+        - {containerPort: 8081, protocol: tcp, appProtocol: grpc}
+""",
+    ),
+    (
+        "ports: appProtocol on a UDP port",
+        False,
+        """
+apiVersion: ecsctl/v1
+kind: Service
+metadata: {name: app, cluster: prod}
+spec:
+  cpu: "1024"
+  memory: "2048"
+  containers:
+    - name: app
+      image: app:latest
+      ports: [{containerPort: 5354, protocol: udp, appProtocol: grpc}]
+""",
+    ),
+    (
+        "ports: appProtocol on a UDP port, upper-case spelling",
+        False,
+        """
+apiVersion: ecsctl/v1
+kind: Service
+metadata: {name: app, cluster: prod}
+spec:
+  cpu: "1024"
+  memory: "2048"
+  containers:
+    - name: app
+      image: app:latest
+      ports: [{containerPort: 5354, protocol: UDP, appProtocol: HTTP}]
 """,
     ),
     (

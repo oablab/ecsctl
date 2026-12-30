@@ -792,6 +792,15 @@ fn validate_ports(cs: &ContainerSpec) -> Result<()> {
                 cs.name
             );
         }
+        // appProtocol selects the Service Connect layer-7 proxy handling
+        // (HTTP/HTTP2/gRPC), which only exists for TCP ports.
+        if p.protocol == PortProtocol::Udp && p.app_protocol.is_some() {
+            anyhow::bail!(
+                "container '{}' port {} sets appProtocol on a UDP mapping: appProtocol applies only to TCP ports, so remove it or change protocol to TCP",
+                cs.name,
+                p.container_port
+            );
+        }
         // Checked against the ECS API reference: "You can't expose the same
         // container port for multiple protocols." So the check is on the port
         // alone, not on the (port, protocol) pair.
@@ -2315,12 +2324,40 @@ fn test_port_shorthand_still_registers_one_tcp_mapping() {
 #[test]
 fn test_ports_accept_lowercase_protocol_spellings() {
     let yaml = ports_yaml(
-        "ports:\n        - containerPort: 5353\n          protocol: udp\n          appProtocol: grpc",
+        "ports:\n        - containerPort: 5353\n          protocol: udp\n        - containerPort: 8081\n          protocol: tcp\n          appProtocol: grpc",
     );
     let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
-    let p = &spec.spec.containers.as_ref().unwrap()[0].ports[0];
-    assert_eq!(p.protocol, PortProtocol::Udp);
-    assert_eq!(p.app_protocol, Some(PortAppProtocol::Grpc));
+    let ports = &spec.spec.containers.as_ref().unwrap()[0].ports;
+    assert_eq!(ports[0].protocol, PortProtocol::Udp);
+    assert_eq!(ports[1].protocol, PortProtocol::Tcp);
+    assert_eq!(ports[1].app_protocol, Some(PortAppProtocol::Grpc));
+    spec.validate().unwrap();
+}
+
+#[test]
+fn test_validate_rejects_app_protocol_on_a_udp_port() {
+    // Both spellings of the protocol, and a different appProtocol each time.
+    for (proto, app) in [("UDP", "GRPC"), ("udp", "http"), ("UDP", "HTTP2")] {
+        let yaml = ports_yaml(&format!(
+            "ports:\n        - containerPort: 5354\n          protocol: {proto}\n          appProtocol: {app}"
+        ));
+        let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+        let err = spec.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("appProtocol on a UDP mapping") && err.contains("5354"),
+            "{proto}+{app}: error was: {err}"
+        );
+    }
+}
+
+#[test]
+fn test_validate_accepts_app_protocol_on_tcp_ports() {
+    // Explicit TCP and the TCP default both take an appProtocol.
+    let yaml = ports_yaml(
+        "ports:\n        - containerPort: 8080\n          appProtocol: HTTP\n        - containerPort: 8081\n          protocol: TCP\n          appProtocol: HTTP2\n        - containerPort: 8082\n          appProtocol: GRPC",
+    );
+    let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+    spec.validate().unwrap();
 }
 
 #[test]
