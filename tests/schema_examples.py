@@ -152,6 +152,40 @@ spec:
 """,
     ),
     (
+        "port and ports on the same container",
+        False,
+        """
+apiVersion: ecsctl/v1
+kind: Service
+metadata: {name: app, cluster: prod}
+spec:
+  cpu: "1024"
+  memory: "2048"
+  containers:
+    - name: app
+      image: app:latest
+      port: 8080
+      ports: [{containerPort: 8080}]
+""",
+    ),
+    (
+        "port: 0 alongside ports",
+        True,
+        """
+apiVersion: ecsctl/v1
+kind: Service
+metadata: {name: app, cluster: prod}
+spec:
+  cpu: "1024"
+  memory: "2048"
+  containers:
+    - name: app
+      image: app:latest
+      port: 0
+      ports: [{containerPort: 8080}]
+""",
+    ),
+    (
         "ports: appProtocol on a UDP port",
         False,
         """

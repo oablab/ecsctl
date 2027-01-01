@@ -202,6 +202,22 @@
               "image"
             ],
             "additionalProperties": false,
+            "not": {
+              "required": [
+                "port",
+                "ports"
+              ],
+              "properties": {
+                "port": {
+                  "not": {
+                    "const": 0
+                  }
+                },
+                "ports": {
+                  "minItems": 1
+                }
+              }
+            },
             "properties": {
               "name": {
                 "type": "string",
