@@ -277,31 +277,31 @@ jobs:
                 console.log(`#${prNumber} — CI failing on bot PR (${pr.user.login}), skipping ${CONTRIBUTOR} flip`);
               }
 
-              // Check last human interaction across issue comments, formal PR reviews,
-              // and inline review-thread comments (skip bot actors).
-              const EXCLUDED_BOTS = ['shaun-agent'];
-              const isHuman = u => Boolean(u && u.type !== 'Bot' && !EXCLUDED_BOTS.includes(u.login));
+              // Check last relevant actor across issue comments, formal PR reviews,
+              // and inline review-thread comments: human actors plus allowlisted maintainer bots.
+              const MAINTAINER_BOTS = ['oab-sentinel-gate[bot]'];
+              const isRelevantActor = u => Boolean(u && (u.type !== 'Bot' || MAINTAINER_BOTS.includes(u.login)));
               const reviews = await getReviews();
               const reviewComments = await getReviewComments();
-              const humanEvents = [
+              const relevantEvents = [
                 ...allComments
-                  .filter(c => isHuman(c.user))
+                  .filter(c => isRelevantActor(c.user))
                   .map(c => ({ at: new Date(c.created_at).getTime(), login: c.user.login, kind: 'comment' })),
                 ...reviews
-                  .filter(r => isHuman(r.user) && r.state !== 'PENDING' && r.submitted_at)
+                  .filter(r => isRelevantActor(r.user) && r.state !== 'PENDING' && r.submitted_at)
                   .map(r => ({ at: new Date(r.submitted_at).getTime(), login: r.user.login, kind: 'review', state: r.state })),
                 ...reviewComments
-                  .filter(rc => isHuman(rc.user))
+                  .filter(rc => isRelevantActor(rc.user))
                   .map(rc => ({ at: new Date(rc.created_at).getTime(), login: rc.user.login, kind: 'review-comment' }))
               ].sort((a, b) => a.at - b.at);
-              // If there are human events, check who acted last.
-              // Last event by someone other than author = ball is with contributor, skip
+              // If there are relevant events, check who acted last.
+              // Last event by someone other than author (or an allowlisted maintainer bot) = ball is with contributor, skip
               // (covers formal CHANGES_REQUESTED reviews without an issue comment),
               // UNLESS the author pushed new commits after closing-soon was applied and no
-              // non-author human has commented/reviewed since closing-soon.
-              // No human events = new PR awaiting first review, fall through.
-              if (humanEvents.length > 0) {
-                const lastEvent = humanEvents[humanEvents.length - 1];
+              // non-author actor has commented/reviewed since closing-soon.
+              // No relevant events = new PR awaiting first review, fall through.
+              if (relevantEvents.length > 0) {
+                const lastEvent = relevantEvents[relevantEvents.length - 1];
                 const pushedClearsPriorMaintainerBall =
                   authorPushedAfterClosingAt !== null && lastEvent.at <= authorPushedAfterClosingAt.getTime();
                 if (lastEvent.login !== pr.user.login && !pushedClearsPriorMaintainerBall) continue;
